@@ -1,0 +1,630 @@
+================================================================================
+DOCUMENTATION AS CODE — PLATFORM DESIGN
+Databricks Platform Team
+================================================================================
+
+
+================================================================================
+1. PROBLEM STATEMENT
+================================================================================
+
+A Databricks platform team accumulates knowledge across multiple systems —
+Confluence, GitLab, ServiceNow — with no unified, navigable source of truth.
+Hierarchy exists in theory but is not followed consistently. Finding the right
+document requires knowing which system to look in and often who wrote it.
+Institutional knowledge is siloed and fragile.
+
+
+================================================================================
+2. VISION
+================================================================================
+
+Treat documentation like software. Every document has a canonical home, a
+version history, a review status, and a deployment pipeline. The system is
+source-agnostic — it ingests from wherever knowledge lives today — and produces
+a single, structured, navigable Docusaurus site that reflects the team's actual
+knowledge state.
+
+The system is agentic but human-directed. Agents do the heavy lifting —
+fetching, classifying, converting, placing. Humans set intent, review
+uncertainty, and correct over time. The system learns from corrections and
+becomes more accurate with each cycle.
+
+
+================================================================================
+3. CORE PRINCIPLES
+================================================================================
+
+1. CLASSIFICATION OVER MANUAL FILING
+   No human should have to decide where a document goes. The classifier agent
+   reads content and metadata, assigns a category with a confidence score, and
+   places it. Uncertainty does not block output — every page always produces
+   a Docusaurus file.
+
+2. HUMAN REVIEW IS ASYNC, NOT BLOCKING
+   The nightly pipeline does not wait for human approval. Humans review output,
+   leave structured instructions, and corrections are applied in the next cycle.
+   The system is always moving forward.
+
+3. INSTRUCTIONS ARE STRUCTURED, NOT FREE-FORM
+   Human guidance is captured as typed, schema-bound instruction objects —
+   placement, content notes, presentation notes. This makes agent parsing
+   reliable and creates an auditable correction history.
+
+4. EVERY DOCUMENT CARRIES PROVENANCE
+   Source system, source ID, ingestion timestamp, classifier confidence, review
+   status, reviewer name. Nothing in the Docusaurus site is a black box.
+
+5. THE TAXONOMY IS THE CONTRACT
+   Category definitions are explicit, maintained, and versioned. They are the
+   shared language between humans and agents. Ambiguity in the taxonomy is
+   ambiguity in the system.
+
+6. THE PIPELINE IS SOURCE-BLIND, THE OUTPUT IS STATUS-TRANSPARENT
+   Once a document enters the normalizer, its origin is irrelevant to
+   classification, placement, or rendering. The agent reasons purely from
+   content. What is always visible is the document's review status — readers
+   can always tell whether a human has validated what they are reading.
+
+
+================================================================================
+4. TAXONOMY (v1)
+================================================================================
+
+Each category has a canonical one-paragraph definition used as the classifier
+agent's routing prompt. Taxonomy is versioned — additions require a written
+definition before activation.
+
+  CATEGORY                  SCOPE
+  ──────────────────────    ────────────────────────────────────────────────────
+  Feature                   Architectural, product, and security vision
+                            documents for platform capabilities. Sub-types:
+                            architectural | product | security
+
+  Change Request (CR)       ServiceFirst-linked work, change records,
+                            approval trails
+
+  Configuration             Workspace inventory, account mappings,
+                            environment specs
+
+  Guides                    How-to docs, collaboration workflows,
+                            ticketing procedures
+
+  Code / Module Walkthrough Technical deep-dives into specific modules
+                            or feature implementations
+
+  Meeting Notes             Time-stamped team records, decisions,
+                            action items
+
+  Solution Walkthrough      Explanatory docs capturing design decisions
+                            and reasoning
+
+  Integration Walkthrough   Cross-system flows, API integrations,
+                            connector specs
+
+  POC / New Product         Exploratory work, proof-of-concept findings,
+                            early-stage proposals
+
+  Pipeline Docs             Data and compute pipeline specifications
+                            and operational notes
+
+  User Journey              Persona-driven flows, tenant onboarding paths,
+                            usage patterns
+
+  Test & QA Strategy        Coverage plans, use case matrices,
+                            validation approaches
+
+
+================================================================================
+5. THE CONNECTOR
+================================================================================
+
+The connector is the only place source-specific logic lives. Authentication,
+pagination, delta detection, attachment handling — all internal. What comes
+out the other side is always the same shape. The agent pipeline never knows
+which source it is talking to.
+
+WHAT THE CONNECTOR HANDLES INTERNALLY
+--------------------------------------
+  Fetching
+    - Authentication with the source
+    - Delta detection — changed or new pages only, not full pulls
+    - Pagination — sources return pages in batches
+    - Rate limiting and retries
+
+  Content Extraction
+    - Strip source-specific markup (Confluence storage format, wiki markup etc.)
+    - Resolve internal links to resolvable references
+    - Extract and inventory attachments — images, PDFs, diagrams
+    - Preserve hierarchy signal as metadata, not structure
+
+  Metadata
+    - Capture author, last modified, labels, space, page ID, version
+    - Normalize field names across sources to the bundle schema
+
+WHAT THE CONNECTOR DOES NOT DO
+--------------------------------
+  - Does not classify
+  - Does not decide placement
+  - Does not modify content beyond normalization
+  - Does not know about Docusaurus
+  - Does not know about the taxonomy
+
+
+THE UNIFORM CONTEXT BUNDLE
+---------------------------
+This is the contract. Every connector, every source, must produce exactly this:
+
+  id:             <source_system>-<source_native_id>
+                  e.g. confluence-CF-00482
+
+  source:         confluence | gitlab | servicenow
+
+  title:          <string>
+
+  body:           <clean plain text or markdown — no source markup>
+
+  namespace:      <space / project / group>
+
+  parent:         <parent page title or id — null if root>
+
+  author:         <string>
+
+  last_modified:  <ISO timestamp>
+
+  version:        <integer>
+
+  labels:         [<string>]
+
+  attachments:
+    - id:             img_1
+      type:           image | pdf | diagram
+      filename:       architecture-overview.png
+      source_url:     <original URL in source system>
+      local_path:     <downloaded location on disk>
+      inline_ref:     [[asset:img_1 | path]] | null
+                      (populated for Confluence, null for others)
+
+  raw_url:        <link back to original page in source system>
+
+  cycle:          <ISO date of ingestion>
+
+Notes on attachments:
+  source_url  — where the attachment lived in the source system
+  local_path  — where the connector downloaded it to on disk
+  inline_ref  — populated where the source supports inline placement
+                (Confluence yes, GitLab/ServiceNow null)
+  The Content Writer checks inline_ref — if present, places inline.
+  If null, places as a linked reference at the bottom of the page.
+
+Adding a new source connector requires only implementing the fetch and
+extraction logic for that source and mapping its fields to this schema.
+The agent pipeline requires zero changes.
+
+
+================================================================================
+6. THE AGENTS
+================================================================================
+
+Five agents. Clean separation of concerns. Each owns exactly one
+responsibility.
+
+──────────────────────────────────────────────────────────────────────────────
+AGENT 1 — CLASSIFIER AGENT
+──────────────────────────────────────────────────────────────────────────────
+Responsibility: Read a context bundle. Decide where it belongs.
+
+Input:   Uniform context bundle
+Output:
+  category:    feature
+  sub_type:    architectural
+  confidence:  0.91
+  reasoning:   "Document discusses OAS framework design decisions and security
+                boundary definitions — aligns with Feature > Architectural"
+
+Rules:
+  - Does not write anything
+  - Does not fetch anything
+  - Pure reasoning output only
+  - Confidence threshold is a tunable config value
+  - Above threshold → placement queue
+  - Below threshold → triage path (still produces output, different path)
+  - The reasoning field is surfaced on the rendered page for triage cases
+
+──────────────────────────────────────────────────────────────────────────────
+AGENT 2 — PLACEMENT AGENT
+──────────────────────────────────────────────────────────────────────────────
+Responsibility: Resolve classifier output to a concrete file path. Always.
+
+Input:   Classifier output + context bundle
+Output:
+  target_path:  /docs/feature/architectural/oas-framework-design.mdx
+  slug:         feature/architectural/oas-framework-design
+  status:       Auto-placed, Pending Review
+
+Path resolution rules:
+  confidence >= threshold  →  /docs/<category>/<sub_type>/
+                               status: Auto-placed, Pending Review
+
+  confidence < threshold   →  /triage/<best_guess_category>/
+                               status: Triage — Awaiting Decision
+
+  instruction override     →  path from instruction object
+                               status: Instruction Applied
+
+Always resolves to a path. Always writes a file. /triage/ is a section
+of the Docusaurus site — not a queue, not a blocked state.
+
+Also handles:
+  - Clean filename derivation from title
+  - Deduplication if a file already exists at that path
+
+──────────────────────────────────────────────────────────────────────────────
+AGENT 3 — INSTRUCTION PROCESSOR AGENT
+──────────────────────────────────────────────────────────────────────────────
+Responsibility: Read locked instruction objects. Build the override map
+for the cycle. Runs once per cycle before writing begins.
+
+Input:   All confirmed instruction objects for the current cycle
+Output:  Per-page override map
+
+Example override map entry:
+  page_id:              CF-00482
+  placement_override:   /docs/integration/databricks-unity-catalog.mdx
+  content_note:         "Add section on access control inheritance —
+                         currently missing"
+  presentation_note:    "Restructure — put architecture diagram before
+                         the config steps"
+
+Rules:
+  - Runs once per cycle, not per page
+  - Placement override takes precedence over classifier output
+  - Content and presentation notes passed as instructions to writer prompt
+  - Conflicting instructions on same page same cycle: later timestamp wins
+  - Earlier conflicting instruction is flagged in cycle log
+
+──────────────────────────────────────────────────────────────────────────────
+AGENT 4 — CONTENT WRITER AGENT
+──────────────────────────────────────────────────────────────────────────────
+Responsibility: Produce the final MDX file. Executes — does not decide.
+
+Input:   Context bundle + placement decision + instruction overrides
+Output:  Complete MDX file with frontmatter + body + status badge
+
+Responsibilities:
+  - Convert source content to clean MDX
+  - Apply content and presentation instructions if present
+  - Stamp full frontmatter
+  - Resolve attachment inline_refs or place as bottom references
+  - Render status badge visibly on the page
+
+Does not classify. Does not determine placement. Receives decisions,
+executes them.
+
+──────────────────────────────────────────────────────────────────────────────
+AGENT 5 — REVIEW AGENT
+──────────────────────────────────────────────────────────────────────────────
+Responsibility: Post-write quality check. Flags issues — does not rewrite.
+
+Input:   Produced MDX file + category definition for assigned category
+Output:
+  page_id:        CF-00482
+  review_flags:
+    - "Content appears to span two categories — feature and integration"
+    - "Missing architecture diagram reference mentioned in body"
+  review_status:  flagged | clean
+
+Rules:
+  - Runs after the Content Writer, before deploy
+  - Does not rewrite content
+  - Annotates only — flags surface as visible review notes on the page
+  - Clean pages publish as-is
+  - Flagged pages publish but carry a visible review note alongside
+    the status badge
+  - Also validates triage-to-docs promotions — when a human instruction
+    moves a page from /triage/ to /docs/, the Review Agent validates
+    the final output before status is marked Human Approved
+
+
+================================================================================
+7. DOCUMENT STATUS MODEL
+================================================================================
+
+Every page renders its status visibly — a badge always present on the page.
+
+  SITUATION                                   STATUS
+  ─────────────────────────────────────────   ──────────────────────────────────
+  Classifier confident, no instruction        Auto-placed, Pending Review
+  Classifier confident, instruction applied   Instruction Applied
+  Human confirmed placement via triage        Auto-placed, Human Approved
+  Classifier uncertain                        Triage — Awaiting Decision
+  Review Agent flagged                        Auto-placed, Pending Review
+                                              + visible review note
+
+
+================================================================================
+8. DOCUMENT FRONTMATTER SCHEMA
+================================================================================
+
+Every MDX file produced by the Content Writer carries:
+
+  ---
+  source:                confluence
+  source_id:             CF-00482
+  raw_url:               https://confluence.example.com/pages/CF-00482
+  category:              feature
+  sub_type:              architectural
+  namespace:             databricks-platform
+  author:                varun
+  last_modified:         2026-06-20T14:32:00Z
+  version:               4
+  ingested_at:           2026-06-26
+  cycle:                 2026-06-26
+  classifier_confidence: 0.91
+  placement:             auto | instruction-override | triage-promoted
+  human_reviewed:        false
+  reviewer:              ~
+  review_status:         clean | flagged
+  status:                Auto-placed, Pending Review
+  ---
+
+
+================================================================================
+9. THE INSTRUCTION OBJECT
+================================================================================
+
+Per-page, per-cycle. Schema-bound. Editable until nightly cutoff.
+
+  page_id:               CF-00482
+  cycle_date:            2026-06-26
+  placement:             /docs/integration/databricks-unity-catalog.mdx
+  content_notes:         "Add section on access control inheritance"
+  presentation_notes:    "Architecture diagram should come before config steps"
+  flag:                  null | archive | delete | cross-ref
+  status:                pending | confirmed | applied | skipped
+  reviewer:              varun
+  last_edited:           2026-06-26T18:45:00Z
+
+INSTRUCTION GUIDELINES
+
+  Allowed:
+    - Placement change — must reference a valid category from the taxonomy
+    - Content note — describe what is missing, wrong, or outdated
+                     (agent rewrites, not verbatim edits)
+    - Presentation note — heading structure, summary block, tone
+    - Flag for deletion or archival
+    - Link to related page (agent adds cross-reference)
+
+  Not allowed:
+    - Direct text injection ("add this paragraph verbatim")
+    - Instructions without a page reference
+    - Contradictory instructions on same page same cycle
+      (later timestamp wins, earlier is flagged)
+
+THE 24-HOUR EDIT WINDOW
+
+  During the day:
+    Reviewer sees a page → leaves structured instruction
+    Instruction saved as pending, tied to page_id
+
+  Before cutoff (configurable, e.g. 11pm):
+    Reviewer opens instruction dashboard
+    Reviews, edits, confirms, or deletes pending instructions
+    Instructions lock at cutoff
+
+  Nightly run:
+    Picks up all confirmed + uncancelled pending instructions
+    Acts in order: placement → content → presentation
+    Logs outcome per instruction
+    Marks each as applied
+
+
+================================================================================
+10. THE NIGHTLY CYCLE
+================================================================================
+
+  STEP 1 — FETCH
+    Connector pulls delta (changed/new pages only) from active sources
+    Produces uniform context bundles
+
+  STEP 2 — INSTRUCTION PROCESSOR
+    Reads all confirmed instruction objects for this cycle
+    Builds per-page override map before any writing begins
+
+  STEP 3 — CLASSIFY
+    Classifier Agent reads each context bundle
+    Outputs category, sub_type, confidence, reasoning
+
+  STEP 4 — PLACE
+    Placement Agent resolves each bundle to a concrete file path
+    High confidence  →  /docs/<category>/<sub_type>/
+    Low confidence   →  /triage/<best_guess_category>/
+    Instruction override  →  path from override map
+
+  STEP 5 — WRITE
+    Content Writer Agent produces MDX for each page
+    Applies instruction overrides where present
+    Stamps full frontmatter and status badge
+    Resolves attachment references
+
+  STEP 6 — REVIEW
+    Review Agent evaluates each produced MDX
+    Flags issues as visible annotations
+    Clean pages pass through unmodified
+
+  STEP 7 — BUILD & DEPLOY
+    Docusaurus builds from the repo
+    Deploys
+    Cycle log written with per-page outcomes
+
+
+================================================================================
+11. FULL FLOW DIAGRAM (TEXT)
+================================================================================
+
+
+  SOURCE SYSTEMS
+  ┌─────────────┐   ┌─────────────┐   ┌─────────────┐
+  │  Confluence │   │   GitLab    │   │ ServiceNow  │
+  └──────┬──────┘   └──────┬──────┘   └──────┬──────┘
+         │                 │                  │
+         ▼                 ▼                  ▼
+  ┌──────────────────────────────────────────────────┐
+  │              SOURCE CONNECTORS                   │
+  │   (source-specific logic lives here only)        │
+  │   auth / delta fetch / markup strip /            │
+  │   attachment download / metadata normalize       │
+  └──────────────────────┬───────────────────────────┘
+                         │
+                         ▼
+  ┌──────────────────────────────────────────────────┐
+  │           UNIFORM CONTEXT BUNDLE                 │
+  │   id, source, title, body, namespace, parent,   │
+  │   author, last_modified, version, labels,        │
+  │   attachments[], raw_url, cycle                  │
+  └──────────────────────┬───────────────────────────┘
+                         │
+            ┌────────────┘
+            │
+            ▼
+  ┌─────────────────────┐     ┌──────────────────────────────┐
+  │  INSTRUCTION        │     │  INSTRUCTION OBJECTS         │
+  │  PROCESSOR AGENT    │◄────│  (locked before cycle runs)  │
+  │                     │     │  placement / content /       │
+  │  builds override    │     │  presentation overrides      │
+  │  map for cycle      │     └──────────────────────────────┘
+  └──────────┬──────────┘
+             │  override map
+             ▼
+  ┌─────────────────────┐
+  │  CLASSIFIER AGENT   │
+  │                     │
+  │  category           │
+  │  sub_type           │
+  │  confidence score   │
+  │  reasoning          │
+  └──────────┬──────────┘
+             │
+      ┌──────┴──────┐
+      │             │
+  High conf     Low conf
+      │             │
+      ▼             ▼
+  ┌───────────────────────┐
+  │   PLACEMENT AGENT     │
+  │                       │
+  │  high conf →          │
+  │  /docs/<cat>/<sub>/   │
+  │                       │
+  │  low conf →           │
+  │  /triage/<cat>/       │
+  │                       │
+  │  override →           │
+  │  path from map        │
+  └──────────┬────────────┘
+             │
+             ▼
+  ┌─────────────────────┐
+  │  CONTENT WRITER     │
+  │  AGENT              │
+  │                     │
+  │  converts to MDX    │
+  │  applies overrides  │
+  │  stamps frontmatter │
+  │  resolves attachments│
+  │  renders status badge│
+  └──────────┬──────────┘
+             │
+             ▼
+  ┌─────────────────────┐
+  │  REVIEW AGENT       │
+  │                     │
+  │  quality check      │
+  │  flags issues       │
+  │  annotates page     │
+  │  clean | flagged    │
+  └──────────┬──────────┘
+             │
+             ▼
+  ┌─────────────────────┐
+  │  DOCUSAURUS BUILD   │
+  │  & DEPLOY           │
+  └──────────┬──────────┘
+             │
+      ┌──────┴────────────────────────────┐
+      │                                   │
+      ▼                                   ▼
+  /docs/<category>/                  /triage/<category>/
+  status: Auto-placed,               status: Triage —
+          Pending Review                     Awaiting Decision
+          or Human Approved          reasoning visible on page
+          or Instruction Applied     instruction slot open
+
+
+================================================================================
+12. THE INSTRUCTION DASHBOARD
+================================================================================
+
+A UI that runs between the previous cycle's output and the nightly cutoff.
+
+  View:
+    - All pages that received instructions today
+    - Status of each: pending | confirmed | edited
+    - Countdown to cutoff
+    - One-click confirm all or review individually
+
+  Per instruction:
+    - Edit placement, content note, presentation note
+    - Delete instruction
+    - Confirm as-is
+
+  After cutoff:
+    - Instructions lock
+    - Nightly run picks them up
+    - Results logged back per instruction
+
+
+================================================================================
+13. WHAT THIS IS NOT
+================================================================================
+
+  - Not a replacement for source systems. Confluence, GitLab, ServiceNow
+    remain. This is a read and render layer, not a write layer.
+
+  - Not a real-time system. Nightly cadence is intentional — it keeps the
+    pipeline predictable and instructions reviewable before they execute.
+
+  - Not a fully autonomous system. Humans own taxonomy, humans review triage,
+    humans set correction intent. Agents execute.
+
+
+================================================================================
+14. PHASING
+================================================================================
+
+  PHASE 1 — Confluence, core pipeline
+    Connector live. Taxonomy defined with written category descriptions.
+    Classifier, Placement, Writer, Review agents. Triage path rendering.
+    Basic instruction object processing. Docusaurus output.
+
+  PHASE 2 — Instruction dashboard
+    UI for reviewing, editing, confirming instructions before cutoff.
+    Cycle history view. Instruction audit log.
+
+  PHASE 3 — GitLab connector
+    Code docs, README files, pipeline specs ingested alongside Confluence.
+    Zero changes to agent pipeline — new connector only.
+
+  PHASE 4 — ServiceNow connector
+    Change records linked to CR category.
+    Bi-directional reference where a CR doc links back to the ticket.
+
+  PHASE 5 — Feedback loop
+    Triage decisions fed back as classifier fine-tuning signals.
+    Confidence scores improve over time.
+    Taxonomy versioning with change history.
+
+
+================================================================================
+END OF DOCUMENT
+================================================================================
